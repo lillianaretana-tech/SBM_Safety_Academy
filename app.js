@@ -180,7 +180,7 @@ function bindEvents() {
   on(dom.adminPinForm, "submit", unlockAdmin);
   on(dom.adminRecordsTab, "click", () => setAdminTab("records"));
   on(dom.adminVideosTab, "click", () => setAdminTab("videos"));
-  [dom.filterPerson, dom.filterProject, dom.filterVideo].forEach((control) => {
+  [dom.filterPerson, dom.filterProject, dom.filterVideo, document.getElementById("reportMonth"), document.getElementById("reportYear")].forEach((control) => {
     on(control, "input", renderAdminRows);
     on(control, "change", renderAdminRows);
   });
@@ -935,6 +935,11 @@ async function loadAdminRows() {
   }
 
   state.adminRows = data.rows || [];
+  const projectSelect = dom.filterProject;
+  const previous = projectSelect.value;
+  projectSelect.replaceChildren(new Option("Todos los proyectos", ""));
+  [...new Set(state.adminRows.map(r => r.ehs_employees?.project_site).filter(Boolean))].sort((a,b)=>a.localeCompare(b)).forEach(p=>projectSelect.add(new Option(p,p)));
+  projectSelect.value = previous;
   if (window.SBMMatriz) window.SBMMatriz.refresh();
   populateVideoFilter();
   renderAdminSummary();
@@ -988,14 +993,21 @@ function getFilteredAdminRows() {
   const person = normalize(dom.filterPerson.value);
   const project = normalize(dom.filterProject.value);
   const videoId = dom.filterVideo.value;
+  const month = document.getElementById("reportMonth").value;
+  const year = document.getElementById("reportYear").value;
 
   return state.adminRows.filter((row) => {
     const employee = row.ehs_employees || {};
     const video = row.ehs_training_videos || {};
     const personText = normalize(`${employee.full_name || ""} ${employee.cedula || ""}`);
     const projectText = normalize(employee.project_site || "");
-    return (!person || personText.includes(person))
-      && (!project || projectText.includes(project))
+    const stamp = row.completed_at || row.updated_at;
+    const date = stamp ? new Date(stamp) : null;
+    const parts = date && Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("en-US", {timeZone:"America/Costa_Rica", year:"numeric", month:"numeric"}).formatToParts(date) : [];
+    const part = type => parts.find(p=>p.type===type)?.value;
+    return (!month || part("month") === month) && (!year || part("year") === year)
+      && (!person || personText.includes(person))
+      && (!project || projectText === project)
       && (!videoId || video.id === videoId);
   });
 }
@@ -1013,7 +1025,7 @@ function renderAdminRows() {
       <td>${escapeHtml(employee.cedula || "")}</td>
       <td>${escapeHtml(employee.project_site || "")}</td>
       <td>${escapeHtml(`${getVideoCode(video)} - ${video.title || ""}`)}</td>
-      <td>${escapeHtml(formatDate(row.completed_at))}</td>
+      <td>${escapeHtml(formatDate(row.completed_at || row.updated_at))}</td>
       <td>${Math.round(Number(row.progress_percent || 0))}%</td>
     `;
     dom.adminRows.appendChild(tr);
@@ -1023,6 +1035,10 @@ function renderAdminRows() {
 
 async function exportExcel() {
   const rows = getFilteredAdminRows();
+  if (!rows.length) { showAlert("No hay registros para los filtros seleccionados."); return; }
+  const period = `${document.getElementById("reportYear").value || "todos"}-${document.getElementById("reportMonth").value.padStart(2,"0") || "todos"}`;
+  const projectName = (dom.filterProject.value || "Todos").replace(/[^\p{L}\p{N}_-]+/gu,"_");
+  const filename = `SBM_Capacitaciones_${projectName}_${period}`;
   const headers = ["Colaborador", "Cedula", "Proyecto", "Video", "Fecha", "Porcentaje", "Completado"];
   const body = rows.map((row) => {
     const employee = row.ehs_employees || {};
@@ -1040,7 +1056,7 @@ async function exportExcel() {
 
   if (!window.ExcelJS) {
     const csv = [headers, ...body].map((line) => line.map(csvCell).join(",")).join("\n");
-    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `sbm-safety-academy-registros-${new Date().toISOString().slice(0, 10)}.csv`);
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${filename}.csv`);
     return;
   }
 
@@ -1058,6 +1074,14 @@ async function exportExcel() {
   summary.addRow([]);
   summary.addRow(["Fecha de exportacion", new Date(), "Total registros", body.length]);
   summary.addRow(["Completados", completed, "Pendientes", body.length - completed]);
+  summary.addRow(["Periodo", period, "Proyecto", dom.filterProject.value || "Todos"]);
+  summary.addRow(["Colaboradores únicos", new Set(body.map(r=>r[1] || r[0])).size]);
+  summary.addRow(["Proyecto", "Registros", "Completados", "Pendientes"]);
+  const groups = new Map();
+  body.forEach(r=>{const p=r[2] || "Sin proyecto"; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(r);});
+  for(const [p, rr] of groups){const n=rr.filter(r=>r[6]==="si").length; summary.addRow([p,rr.length,n,rr.length-n]);}
+  summary.getRow(7).font={bold:true};
+  summary.getRow(1).height=28;
   summary.getColumn(1).width = 24;
   summary.getColumn(2).width = 22;
   summary.getColumn(3).width = 18;
@@ -1073,7 +1097,7 @@ async function exportExcel() {
     cell.alignment = { vertical: "middle", horizontal: "center", wrapText: true };
   });
   records.columns = headers.map((header, index) => {
-    const longest = Math.max(header.length, ...body.map((row) => String(row[index] || "").length));
+    const longest = body.reduce((max,row)=>Math.max(max,String(row[index] ?? "").length),header.length);
     return { width: Math.min(Math.max(longest + 3, 14), 44) };
   });
   records.eachRow((row, rowNumber) => {
@@ -1084,8 +1108,18 @@ async function exportExcel() {
     });
   });
 
+  records.pageSetup = {orientation:"landscape", fitToPage:true, fitToWidth:1, fitToHeight:0, printTitlesRow:"1:1"};
+  let sheetIndex=0;
+  for (const [project, rr] of groups) {
+    const sheet=workbook.addWorksheet(`P${++sheetIndex} ${project.replace(/[\\/?*:\[\]]/g," ")}`.slice(0,31), {views:[{state:"frozen",ySplit:1}]});
+    sheet.columns=records.columns.map(c=>({width:c.width}));
+    sheet.addRow(headers); rr.forEach(r=>sheet.addRow(r));
+    sheet.autoFilter={from:{row:1,column:1},to:{row:1,column:headers.length}};
+    sheet.eachRow((row,n)=>row.eachCell((cell,i)=>{cell.style={...records.getRow(n===1?1:2).getCell(i).style}; if(n>1) cell.fill={type:"pattern",pattern:"solid",fgColor:{argb:n%2===0?"FFF8FAFC":"FFFFFFFF"}};}));
+    sheet.pageSetup={orientation:"landscape",fitToPage:true,fitToWidth:1,fitToHeight:0,printTitlesRow:"1:1"};
+  }
   const buffer = await workbook.xlsx.writeBuffer();
-  downloadBlob(new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), `sbm-safety-academy-registros-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  downloadBlob(new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), `${filename}.xlsx`);
 }
 
 function downloadBlob(blob, filename) {
